@@ -18,14 +18,13 @@ class Sheet {
             <a class="dropdown-item" role="button" href="#" onclick="sheetManager.get_active().copy_selected_to_new_sheet()">Copy selected to new sheet</a>
             <a class="dropdown-item" role="button" href="#" onclick="confirm_modal('Are you sure you want to delete selected records?',()=>$(this).parents('table').data().sheet.delete_selected())">Delete selected rows</a>
             <a class="dropdown-item" role="button" href="#" onclick="confirm_modal('Are you sure you want to delete unselected records?',()=>$(this).parents('table').data().sheet.delete_unselected())">Delete unselected rows</a>
-            <!-- <div class="dropdown-divider"></div> -->
-            <!-- <h6 class="dropdown-header">Filtering</h6> -->
-            <!-- <a class="dropdown-item" role="button" href="#" onclick="$(this).parents('table').data().sheet.remove_filters()">Remove all filters</a> -->
-            <!-- <a class="dropdown-item" role="button" href="#" onclick="$(this).parents('table').data().sheet.filter_selected()">Show selected</a> -->
-            <!-- <a class="dropdown-item" role="button" href="#" onclick="$(this).parents('table').data().sheet.filter_unselected()">Show unselected</a> -->
-            <!-- <a class="dropdown-item" role="button" href="#" onclick="$(this).parents('table').data().sheet.filter_errors()">Show rows with errors</a> -->
-            <!-- <div class="dropdown-divider"></div> -->
+            <div class="dropdown-divider"></div>
             <h6 class="dropdown-header">Filtering</h6>
+            <a class="dropdown-item" role="button" href="#" onclick="$(this).parents('table').data().sheet.remove_filters()">Remove all filters</a>
+            <a class="dropdown-item" role="button" href="#" onclick="$(this).parents('table').data().sheet.filter_selected()">Show selected</a>
+            <a class="dropdown-item" role="button" href="#" onclick="$(this).parents('table').data().sheet.filter_unselected()">Show unselected</a>
+            <a class="dropdown-item" role="button" href="#" onclick="$(this).parents('table').data().sheet.filter_errors()">Show rows with errors</a>
+            <a class="dropdown-item" role="button" href="#" onclick="$(this).parents('table').data().sheet.filter_success()">Show successful requests</a>
             <a class="dropdown-item" role="button" href="#" onclick="$(this).parents('table').data().sheet.clear_errors()">Clear errors</a>
             
         </div>
@@ -343,20 +342,41 @@ class Sheet {
 
     clear_errors(){
         this.#rows.filter(row=>row.hasError).forEach(row=>row.unset_error());
+        this.schedule_virtual_update();
+        sheetManager.update_stats();
     }
 
+    /**
+     * Apply a named row predicate as a filter layer (AND with column filters).
+     * @param {string} key
+     * @param {(row: Row) => boolean} predicate
+     */
+    #apply_named_filter(key, predicate) {
+        this.#rows.forEach((row) => {
+            if (predicate(row)) row.filter_in(key);
+            else row.filter_out(key);
+        });
+        this.schedule_virtual_update();
+        sheetManager.update_stats();
+    }
 
     remove_filters() {
-        alert_modal("Not yet implemented");
+        this.#rows.forEach((row) => row.clear_all_filters());
+        this.#el.find("th.filterActive").removeClass("filterActive");
+        this.schedule_virtual_update();
+        sheetManager.update_stats();
     }
     filter_selected() {
-        alert_modal("Not yet implemented");
+        this.#apply_named_filter("__selection__", (row) => row.isSelected);
     }
     filter_unselected() {
-        alert_modal("Not yet implemented");
+        this.#apply_named_filter("__selection__", (row) => !row.isSelected);
     }
     filter_errors() {
-        alert_modal("Not yet implemented");
+        this.#apply_named_filter("__status__", (row) => row.hasError || row.requestStatus === "error");
+    }
+    filter_success() {
+        this.#apply_named_filter("__status__", (row) => row.requestStatus === "success");
     }
     /**1889562
      *

@@ -373,6 +373,8 @@ let overlay = (($overlay)=>{
         el: $overlay,
         _progress: $overlay.find("progress"),
         _progressText: $overlay.find("#progressText"),
+        _cancelBtn: $overlay.find("#overlayCancel"),
+        _onCancel: null,
         max: 0,
         show: function (text="") {
             this.el.show();
@@ -382,12 +384,25 @@ let overlay = (($overlay)=>{
         hide: function () {
             this.el.hide();
             this._progress.hide();
+            this._cancelBtn.hide().off("click");
+            this._onCancel = null;
             return this;
         },
-        set_progress: function(max,val=0) {
+        set_progress: function(max,val=0, cancelable=false) {
             this._progress.attr("max",max).attr("value",val).show();
             this._progressText.text("0%");
             this.max = max;
+            if (cancelable) {
+                this._cancelBtn.show().off("click").on("click", () => {
+                    if (typeof this._onCancel === "function") this._onCancel();
+                });
+            } else {
+                this._cancelBtn.hide().off("click");
+            }
+            return this;
+        },
+        on_cancel: function(fn) {
+            this._onCancel = fn;
             return this;
         },
         progress: function(val) {

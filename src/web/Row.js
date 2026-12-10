@@ -163,6 +163,14 @@ class Row {
     }
 
     /**
+     * Clear every filter layer and show the row.
+     */
+    clear_all_filters() {
+        this.#filtercols = [];
+        this.show();
+    }
+
+    /**
      *
      * @param cell
      * @returns {number}
@@ -380,6 +388,14 @@ class Row {
     }
 
     /**
+     * Last request visual status: "error" | "success" | "loading" | ""
+     * @returns {string}
+     */
+    get requestStatus() {
+        return this.#statusClass || "";
+    }
+
+    /**
      * show row as having errors (add error class)
      * @param err
      */
@@ -396,6 +412,7 @@ class Row {
     unset_error() {
         this.#statusClass = "";
         this.hasError = false;
+        this.lastError = null;
         if(this.#el) this.#el.removeClass("error success loading");
     }
 

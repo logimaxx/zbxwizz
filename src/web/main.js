@@ -16,31 +16,72 @@ function load_req_tpl(editor, key) {
     }
 }
 
+/**
+ * Re-validate Zabbix API connectivity before Import / Pull / Push.
+ * @param {boolean} [silent=false]
+ * @returns {Promise<boolean>}
+ */
+async function ensure_zbx_ready(silent = false) {
+    if (!zbx || !zbx.url || !zbx.apiKey) {
+        if (!silent) {
+            alert_modal("Zabbix connection not configured. Please check configuration <a href='' data-toggle='modal' data-target='#zbxConfigModal' data-dismiss='modal'>here</a>");
+        }
+        set_zbx_connection_ui(false);
+        return false;
+    }
+    const ok = await zbx.validate_connection();
+    set_zbx_connection_ui(ok);
+    if (!ok && !silent) {
+        alert_modal("Zabbix connection down. Please check configuration <a href='' data-toggle='modal' data-target='#zbxConfigModal' data-dismiss='modal'>here</a>");
+    }
+    return ok;
+}
+
+/**
+ * Wire overlay Cancel to abort the current Zabbix bulk run.
+ */
+function bind_bulk_cancel() {
+    overlay.on_cancel(() => {
+        if (zbx) zbx.cancel();
+        overlay._progressText.text("Cancelling…");
+    });
+}
 
 async function import_from_api (sheet,resource, tpl){
     if(!sheet)
         sheet = sheetManager.new_sheet();
     
-    if(!zbx.status) {
-        return alert_modal("Zabbix connection down. Please check configuration <a href='' data-toggle='modal' data-target='#zbxConfigModal' data-dismiss='modal'>here</a>");
+    if(!(await ensure_zbx_ready())) {
+        return Promise.reject("Zabbix connection down");
     }
 
     overlay.show();
-    let params;
     return new Promise((resolve,reject)=>{
         try {
             tpl = eval("`" + tpl + "`");
-            params = JSON.parse(tpl);
+            let params = JSON.parse(tpl);
             const explicitLimit = typeof params.limit === "number";
             const usedLimit = explicitLimit ? params.limit : 5;
 
             zbx.get(resource, params)
                 .then((data) => {
-                    if (!data.result)
-                        reject(json(data));
+                    if (!data) {
+                        reject("Empty response from Zabbix API");
+                        return;
+                    }
+                    if (typeof data.error !== "undefined") {
+                        reject(typeof data.error === "string" ? data.error : json(data.error));
+                        return;
+                    }
+                    if (!Object.prototype.hasOwnProperty.call(data, "result")) {
+                        reject("Response missing JSON-RPC result");
+                        return;
+                    }
 
-                    if (data.result.length === 0)
+                    if (!Array.isArray(data.result) || data.result.length === 0) {
                         resolve(null);
+                        return;
+                    }
                     
                     data = {
                         fields: Object.keys(data.result[0]),
@@ -86,30 +127,30 @@ async function import_from_api (sheet,resource, tpl){
 // function req_import_from_api(reqTpl, form) {
 // function req_import_from_api(sheet, form, validTpl=false,success=new Function()) {
 function req_import_from_api(sheet, resource, operation, template,success=new Function()) {
-    if(!zbx.status)
-        return alert_modal("Zabbix connection down. Please check configuration <a href='' data-toggle='modal' data-target='#zbxConfigModal'>here</a>");
+    ensure_zbx_ready().then((ok) => {
+        if (!ok) return;
 
-    if(!resource) {
-        alert_modal("No resource selected");
-        return;
-    }
-    // let reqTpl = form.find(".jsoneditorcontainer").data().editor.getText();
-    
-    import_from_api (sheet,resource,template)
-        .then((resp)=>{
-            if(resp===null) 
-                normal_modal({
-                    body: 'No records returned'
-                })
-        })
-        .catch((e)=>{
-            log(e);
-            normal_modal({
-                body: 'Error perfoming the request:<pre class="pre" style="overflow: scroll">'+template+"/ "+e+'</pre>'
+        if(!resource) {
+            alert_modal("No resource selected");
+            return;
+        }
+        
+        import_from_api (sheet,resource,template)
+            .then((resp)=>{
+                if(resp===null) 
+                    normal_modal({
+                        body: 'No records returned'
+                    })
             })
-        })
-        .finally(()=>overlay.hide())
-    success();
+            .catch((e)=>{
+                log(e);
+                normal_modal({
+                    body: 'Error perfoming the request:<pre class="pre" style="overflow: scroll">'+template+"/ "+e+'</pre>'
+                })
+            })
+            .finally(()=>overlay.hide())
+        success();
+    });
 }
 
 /**
@@ -181,9 +222,10 @@ function remove_template(btn) {
  */
 // function push_to_api(sheet, form, validTpl=false,success=new Function()) {
 async function push_to_api(sheet, resource, operation, template,success=new Function()) {
-    return new Promise((resolve,reject)=>{
-        if(!zbx.status)
-            return alert_modal("Zabbix connection down. Please check configuration <a href='' data-toggle='modal' data-target='#zbxConfigModal'>here</a>");
+    return new Promise(async (resolve,reject)=>{
+        if(!(await ensure_zbx_ready())) {
+            return reject("Zabbix connection down");
+        }
 
         normal_modal({
             buttons: [],
@@ -205,7 +247,8 @@ async function push_to_api(sheet, resource, operation, template,success=new Func
             sheet.clear_errors();
             let rows = sheet.rows.filter(row => row.isSelected && !row.isHidden);
             let cnt = 0;
-            overlay.show().set_progress(rows.length);
+            overlay.show().set_progress(rows.length, 0, true);
+            bind_bulk_cancel();
             let reqArr = [];
             rows.forEach((row) => {
                 row.lastResponse = null;
@@ -246,15 +289,11 @@ async function push_to_api(sheet, resource, operation, template,success=new Func
                  * @param {Row} row
                  */
                 (resp,row)=>{
-                    if(typeof resp.error!=="undefined")
-                        return row.set_error(resp.error);
-                    if(typeof resp.result!=="undefined") {
-                        if(Array.isArray(resp.result) && resp.result.length===0)
-                            return row.set_error("Not found");
-                        row.lastResponse = resp;
-                        return row.set_success();
-                    }
-                    row.set_error(resp);
+                    row.lastResponse = resp;
+                    const verdict = ZBXApi.interpret_response(resp, method);
+                    if (!verdict.ok)
+                        return row.set_error(verdict.error);
+                    return row.set_success();
                 },
                 /**
                  *
@@ -263,6 +302,10 @@ async function push_to_api(sheet, resource, operation, template,success=new Func
                  */
                 (err,row)=>{
                     log("error",err)
+                    if (err && err.aborted) {
+                        row.unset_loading();
+                        return;
+                    }
                     row.set_error(err);
                 },
                 (row)=>{
@@ -270,6 +313,7 @@ async function push_to_api(sheet, resource, operation, template,success=new Func
                     overlay.progress(cnt);
                 })
                 .finally(()=>{
+                    rows.forEach((row) => row.unset_loading());
                     overlay.hide();
                     resolve("ok");
                 });
@@ -287,10 +331,9 @@ async function push_to_api(sheet, resource, operation, template,success=new Func
  * @param success
  */
 async function pull_from_api(sheet, resource, operation,template, success=new Function(),label=null) {
-    return new Promise((resolve,reject)=>{
-        if(!zbx.status) {
-            alert_modal("Zabbix connection down. Please check configuration <a href='' data-toggle='modal' data-target='#zbxConfigModal'>here</a>");
-            return reject();
+    return new Promise(async (resolve,reject)=>{
+        if(!(await ensure_zbx_ready())) {
+            return reject("Zabbix connection down");
         }
 
     
@@ -302,7 +345,9 @@ async function pull_from_api(sheet, resource, operation,template, success=new Fu
             return reject();
         }
 
-        overlay.show().set_progress(rows.length);
+        const method = resource + ".get";
+        overlay.show().set_progress(rows.length, 0, true);
+        bind_bulk_cancel();
         let reqArr = [];
         rows.forEach(/**
             * @param row
@@ -318,32 +363,39 @@ async function pull_from_api(sheet, resource, operation,template, success=new Fu
                     reqArr.push({params: obj(request), ctx: row});
                 } catch (e) {
                     log(e, template, request,data);
+                    row.set_error(e);
                     return;
                 }
 
                 
             });
         let cnt = 0;
-        zbx.bulk_req(resource+".get",reqArr,
+        zbx.bulk_req(method,reqArr,
             /**
              *
              * @param resp
              * @param {Row} row
              */
             (resp,row) => {
-                if (typeof resp.error !== "undefined")
-                    return row.set_error(resp.error);
-                if (resp.result) {
-                    if(resp.result.length)
-                        row.data[label] = resp.result.length===1 ? resp.result[0] : resp.result ;
-                    else {
-                        row.data[label]  = null;
-                        row.set_error("Not found");
-                    }
-                }
                 row.lastResponse = resp;
+                const verdict = ZBXApi.interpret_response(resp, method);
+                if (!verdict.ok) {
+                    if (label) row.data[label] = null;
+                    return row.set_error(verdict.error);
+                }
+                const result = verdict.result;
+                if (Array.isArray(result)) {
+                    row.data[label] = result.length === 1 ? result[0] : result;
+                } else {
+                    row.data[label] = result;
+                }
+                row.set_success();
             },
             (err,row)=>{
+                if (err && err.aborted) {
+                    row.unset_loading();
+                    return;
+                }
                 row.set_error(err)
             },
             (row)=>{
@@ -352,6 +404,7 @@ async function pull_from_api(sheet, resource, operation,template, success=new Fu
                 row.unset_loading();
             })
             .finally(()=>{
+                rows.forEach((row) => row.unset_loading());
                 overlay.hide()
                 resolve("ok");
             });
@@ -747,20 +800,9 @@ function zbx_connect() {
     form.bulkquerymode.value = bulkquerymode;
     zbx = new ZBXApi(url, token,bulkquerymode);
     overlay.show();
-    zbx.get("host", {limit: 1}).then(data => {
-        if (data && typeof data.result !== "undefined") {
-            set_zbx_connection_ui(true);
-            zbx.status = true;
-        }
-        else {
-            set_zbx_connection_ui(false);
-            zbx.status = false;
-        }
-    })
-    .catch(e=>{
-        log("could not connect to zabbix. Invalid URL or token?");
-        set_zbx_connection_ui(false);
-        zbx.status = false;
+    zbx.validate_connection().then(ok => {
+        set_zbx_connection_ui(ok);
+        if (!ok) log("could not connect to zabbix. Invalid URL or token?");
     }).finally(() => overlay.hide());
 }
 
@@ -837,6 +879,72 @@ function preview_request(editor,tpl,rowContext=true) {
         
     } catch (e) {
         log(e);
+    }
+}
+
+/**
+ * Live-test Import/Pull template against Zabbix and show request + response.
+ * @param {HTMLFormElement} form
+ * @param {boolean} rowContext
+ */
+async function preview_api_response(form, rowContext = false) {
+    const previewEl = $(form).find(".preview");
+    const editor = $(form).find(".jsoneditorcontainer").data("editor");
+    if (!editor) return;
+
+    const resource = form.resource && form.resource.value;
+    if (!resource) {
+        previewEl.removeClass("alert-success").addClass("alert-danger")
+            .children().text("No resource selected");
+        return;
+    }
+
+    if (!(await ensure_zbx_ready())) return;
+
+    let requestText;
+    let params;
+    try {
+        const tpl = editor.getText();
+        if (rowContext) {
+            const row = sheetManager.get_active_sheet().rows.filter((r) => r.isSelected)[0];
+            if (!row) {
+                previewEl.removeClass("alert-success").addClass("alert-danger")
+                    .children().text("No rows selected");
+                return;
+            }
+            const data = row.script_data;
+            with (data) {
+                requestText = eval("`" + tpl + "`");
+            }
+        } else {
+            requestText = eval("`" + tpl + "`");
+        }
+        params = obj(requestText);
+    } catch (e) {
+        previewEl.removeClass("alert-success").addClass("alert-danger")
+            .children().text("Invalid request template: " + e.message);
+        return;
+    }
+
+    previewEl.removeClass("alert-danger alert-success").addClass("alert-secondary")
+        .children().text("Request:\n" + requestText + "\n\nFetching response…");
+
+    try {
+        const method = resource + ".get";
+        const resp = await zbx.req(method, params, true);
+        const verdict = ZBXApi.interpret_response(resp, method);
+        const body =
+            "Request:\n" + requestText +
+            "\n\nResponse:\n" + JSON.stringify(resp, null, 2) +
+            (verdict.ok ? "" : "\n\nNote: classified as failure — " +
+                (typeof verdict.error === "string" ? verdict.error : JSON.stringify(verdict.error)));
+        previewEl.removeClass("alert-secondary")
+            .toggleClass("alert-success", verdict.ok)
+            .toggleClass("alert-danger", !verdict.ok)
+            .children().text(body);
+    } catch (e) {
+        previewEl.removeClass("alert-secondary alert-success").addClass("alert-danger")
+            .children().text("Request:\n" + requestText + "\n\nError:\n" + (e && e.message ? e.message : e));
     }
 }
 
